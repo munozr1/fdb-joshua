@@ -21,8 +21,10 @@
 
 import argparse
 import datetime
+import json
 import os
 import pwd
+import re
 import sys
 import threading
 import time
@@ -193,6 +195,227 @@ def resume_ensemble(ensemble, sanity=False, **args):
         print("Already running: ", ensemble, sanity)
 
 
+_SEVERITY_LABELS = {
+    10: "SevInfo",
+    20: "SevWarn",
+    30: "SevWarnAlways",
+    40: "SevError",
+    50: "SevFatalError",
+}
+
+_XML_TAG_RE = re.compile(r"<(\w+)\s+((?:[^>]|\n)*?)/>", re.DOTALL)
+_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _detect_trace_type(content):
+    first = content[:4096]
+    if re.search(r"^\s*<(Trace|Event)", first, re.MULTILINE) or re.search(
+        r"<\w+\s+Severity=", first
+    ):
+        return "xml"
+    if re.search(r'^\s*\{.*"Severity"', first, re.MULTILINE):
+        return "json"
+    if re.search(r'Severity="', content[:8192]):
+        return "xml"
+    if re.search(r'"Severity"', content[:8192]):
+        return "json"
+    return "unknown"
+
+
+def _extract_xml_errors(content, min_sev):
+    errors = []
+    for match in _XML_TAG_RE.finditer(content):
+        tag_name = match.group(1)
+        attrs_str = match.group(2)
+        sev_match = re.search(r'Severity="(\d+)"', attrs_str)
+        if sev_match:
+            sev = int(sev_match.group(1))
+            if sev >= min_sev:
+                errors.append(
+                    {
+                        "tag": tag_name,
+                        "severity": sev,
+                        "attrs": dict(_ATTR_RE.findall(attrs_str)),
+                        "raw": match.group(0).strip(),
+                    }
+                )
+        elif tag_name == "TestUnexpectedlyNotFinished":
+            attrs = dict(_ATTR_RE.findall(attrs_str))
+            sev = int(attrs.get("Severity", "40"))
+            if sev >= min_sev:
+                errors.append(
+                    {
+                        "tag": tag_name,
+                        "severity": sev,
+                        "attrs": attrs,
+                        "raw": match.group(0).strip(),
+                    }
+                )
+    return errors
+
+
+def _extract_json_errors(content, min_sev):
+    errors = []
+    for line in content.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
+            sev = event.get("Severity", 0)
+            if isinstance(sev, str):
+                sev = int(sev)
+            if sev >= min_sev:
+                errors.append(
+                    {
+                        "tag": event.get("Type", "Unknown"),
+                        "severity": sev,
+                        "attrs": {k: str(v) for k, v in event.items()},
+                        "raw": line,
+                    }
+                )
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return errors
+
+
+def _extract_test_context(content):
+    test_contexts = []
+    seen = set()
+    for match in _XML_TAG_RE.finditer(content):
+        attrs = dict(_ATTR_RE.findall(match.group(2)))
+        test_file = attrs.get("TestFile", "")
+        seed = attrs.get("RandomSeed", "")
+        if test_file and seed:
+            key = f"{test_file}|{seed}"
+            if key not in seen:
+                seen.add(key)
+                test_contexts.append({"test_file": test_file, "seed": seed})
+    for line in content.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
+            test_file = event.get("TestFile", "")
+            seed = str(event.get("RandomSeed", ""))
+            if test_file and seed:
+                key = f"{test_file}|{seed}"
+                if key not in seen:
+                    seen.add(key)
+                    test_contexts.append({"test_file": test_file, "seed": seed})
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return test_contexts
+
+
+def _print_verbose_errors(errors, min_sev, test_contexts, result_code, host, seed):
+    SEP = "=" * 80
+    THIN = "-" * 80
+    lines = []
+
+    lines.append(SEP)
+    lines.append(
+        f"  Result: code={result_code}  host={host}  seed={seed}"
+    )
+    lines.append(
+        f"  FDB ERRORS  (Severity >= {min_sev}"
+        f" / {_SEVERITY_LABELS.get(min_sev, f'Sev{min_sev}')})"
+    )
+    lines.append(SEP)
+
+    if not errors:
+        lines.append("  No errors found.")
+        lines.append("")
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        return
+
+    lines.append(f"  Found {len(errors)} error(s):")
+    lines.append("")
+
+    by_type = {}
+    for err in errors:
+        by_type.setdefault(err["tag"], []).append(err)
+
+    for tag, tag_errors in sorted(by_type.items()):
+        lines.append(THIN)
+        lines.append(f"  {tag}  ({len(tag_errors)} occurrence(s))")
+        lines.append(THIN)
+        lines.append("")
+        for i, err in enumerate(tag_errors, 1):
+            sev = err["severity"]
+            sev_label = _SEVERITY_LABELS.get(sev, f"Sev{sev}")
+            lines.append(f"  [{i}] <{err['tag']}>  [{sev_label}]")
+            priority_keys = [
+                "Type", "Severity", "ErrorKind", "DateTime", "Time",
+                "Machine", "ID", "Signal", "Name", "TestFile", "RandomSeed",
+            ]
+            printed = set()
+            for key in priority_keys:
+                if key in err["attrs"]:
+                    val = err["attrs"][key]
+                    if len(val) > 200:
+                        val = val[:197] + "..."
+                    lines.append(f"        {key:30s} = {val}")
+                    printed.add(key)
+            for key, val in err["attrs"].items():
+                if key not in printed:
+                    if len(val) > 200:
+                        val = val[:197] + "..."
+                    lines.append(f"        {key:30s} = {val}")
+            lines.append("")
+            raw = err["raw"]
+            if len(raw) > 400:
+                raw = raw[:397] + "..."
+            lines.append(f"        RAW: {raw}")
+            lines.append("")
+
+    # Collect repro entries from both test_contexts and error attrs
+    repro_entries = []
+    seen_repro = set()
+    for ctx in (test_contexts or []):
+        key = f"{ctx['test_file']}|{ctx['seed']}"
+        if key not in seen_repro:
+            seen_repro.add(key)
+            repro_entries.append(ctx)
+    for err in errors:
+        tf = err["attrs"].get("TestFile", "")
+        rs = err["attrs"].get("RandomSeed", "")
+        if tf and rs:
+            key = f"{tf}|{rs}"
+            if key not in seen_repro:
+                seen_repro.add(key)
+                repro_entries.append({"test_file": tf, "seed": rs})
+        elif tf:
+            key = f"{tf}|noseed"
+            if key not in seen_repro:
+                seen_repro.add(key)
+                repro_entries.append({"test_file": tf, "seed": ""})
+
+    if repro_entries:
+        lines.append(SEP)
+        lines.append("  REPRODUCE FAILED TEST(S)")
+        lines.append(SEP)
+        lines.append("")
+        for entry in repro_entries:
+            tf = entry["test_file"]
+            s = entry["seed"]
+            if s:
+                cmd = f"./bin/fdbserver -r simulation -f {tf} -s {s} -b on"
+            else:
+                cmd = f"./bin/fdbserver -r simulation -f {tf} -b on"
+            lines.append(f"    {cmd}")
+        lines.append("")
+
+    sys.stdout.write("\n".join(lines) + "\n")
+    sys.stdout.flush()
+
+
 def tail_ensemble(
     ensemble,
     raw=False,
@@ -202,6 +425,8 @@ def tail_ensemble(
     simple=False,
     stopped=False,
     username=None,
+    verbose_errors=False,
+    min_severity=40,
     **args
 ):
     if simple:
@@ -261,10 +486,21 @@ def tail_ensemble(
                 )
                 raise
 
+        if verbose_errors:
+            trace_type = _detect_trace_type(output)
+            if trace_type == "xml":
+                errors = _extract_xml_errors(output, min_severity)
+            elif trace_type == "json":
+                errors = _extract_json_errors(output, min_severity)
+            else:
+                errors = _extract_xml_errors(output, min_severity) or _extract_json_errors(output, min_severity)
+            test_contexts = _extract_test_context(output)
+            _print_verbose_errors(errors, min_severity, test_contexts, result_code, host, seed)
+
         if raw or xml:
             sys.stdout.write(output)
             sys.stdout.flush()
-        else:
+        elif not verbose_errors:
             print(hex(versionstamp), result_code, host, seed, repr(output))
     if xml:
         sys.stdout.write("</Trace>")
@@ -598,6 +834,20 @@ if __name__ == "__main__":
     )
     parser_tail.add_argument(
         "--sanity", action="store_true", help="get output from sanity ensembles"
+    )
+    parser_tail.add_argument(
+        "--verbose-errors",
+        dest="verbose_errors",
+        action="store_true",
+        help="extract and pretty-print error events (Severity >= threshold) from each result, with reproduction commands",
+    )
+    parser_tail.add_argument(
+        "--min-severity",
+        dest="min_severity",
+        type=int,
+        default=40,
+        metavar="N",
+        help="minimum severity level to report with --verbose-errors (default: 40 = SevError)",
     )
     parser_tail.set_defaults(cmd=tail_ensemble)
 
